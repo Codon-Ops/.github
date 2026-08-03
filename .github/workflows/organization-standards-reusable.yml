@@ -1,0 +1,204 @@
+name: Organization standards reusable
+
+on:
+  workflow_call:
+    inputs:
+      constitution_metadata_path:
+        description: Path to the repository's constitution metadata file.
+        required: false
+        default: .agents/constitution-version.yml
+        type: string
+      constitution_copy_path:
+        description: Path to the committed local constitution copy.
+        required: false
+        default: .agents/AGENTS-CONSTITUTION.md
+        type: string
+      root_agents_path:
+        description: Path to the repository-root AGENTS.md file.
+        required: false
+        default: AGENTS.md
+        type: string
+      codeowners_path:
+        description: Path to the repository CODEOWNERS file.
+        required: false
+        default: .github/CODEOWNERS
+        type: string
+      enforce_agents_structure:
+        description: Require the standard bootstrap and precedence sections.
+        required: false
+        default: true
+        type: boolean
+      enforce_repository_profile:
+        description: Fail when template placeholders remain in root AGENTS.md.
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    name: Validate constitution and repository standards
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Validate committed standards
+        shell: bash
+        env:
+          METADATA_PATH: ${{ inputs.constitution_metadata_path }}
+          CONSTITUTION_COPY: ${{ inputs.constitution_copy_path }}
+          ROOT_AGENTS: ${{ inputs.root_agents_path }}
+          CODEOWNERS_PATH: ${{ inputs.codeowners_path }}
+          ENFORCE_AGENTS_STRUCTURE: ${{ inputs.enforce_agents_structure }}
+          ENFORCE_REPOSITORY_PROFILE: ${{ inputs.enforce_repository_profile }}
+        run: |
+          set -euo pipefail
+
+          fail() {
+            echo "::error::$1"
+            exit 1
+          }
+
+          require_file() {
+            local path="$1"
+
+            test -f "$path" || fail "Required file is missing: $path"
+            git ls-files --error-unmatch -- "$path" >/dev/null 2>&1 ||
+              fail "Required file is not tracked by Git: $path"
+          }
+
+          top_scalar() {
+            local key="$1"
+            local file="$2"
+
+            awk -v key="$key" '
+              $0 ~ "^" key ":[[:space:]]*" {
+                value = $0
+                sub("^[^:]+:[[:space:]]*", "", value)
+                sub(/[[:space:]]+#.*/, "", value)
+                gsub(/^"/, "", value)
+                gsub(/"$/, "", value)
+                print value
+                exit
+              }
+            ' "$file"
+          }
+
+          block_scalar() {
+            local block="$1"
+            local key="$2"
+            local file="$3"
+
+            awk -v block="$block" -v key="$key" '
+              $0 ~ "^" block ":[[:space:]]*$" {
+                inside = 1
+                next
+              }
+
+              inside && $0 ~ "^[^[:space:]]" {
+                inside = 0
+              }
+
+              inside && $0 ~ "^[[:space:]]+" key ":[[:space:]]*" {
+                value = $0
+                sub("^[[:space:]]*" key ":[[:space:]]*", "", value)
+                sub(/[[:space:]]+#.*/, "", value)
+                gsub(/^"/, "", value)
+                gsub(/"$/, "", value)
+                print value
+                exit
+              }
+            ' "$file"
+          }
+
+          require_file "$METADATA_PATH"
+          require_file "$CONSTITUTION_COPY"
+          require_file "$ROOT_AGENTS"
+          require_file "$CODEOWNERS_PATH"
+
+          if git check-ignore --no-index -q "$CONSTITUTION_COPY"; then
+            fail "The local constitution copy is ignored by Git: $CONSTITUTION_COPY"
+          fi
+
+          schema_version="$(top_scalar "schema_version" "$METADATA_PATH")"
+          constitution_version="$(block_scalar "constitution" "version" "$METADATA_PATH")"
+          source_revision="$(block_scalar "source" "revision" "$METADATA_PATH")"
+          source_url="$(block_scalar "source" "canonical_url" "$METADATA_PATH")"
+          integrity_algorithm="$(block_scalar "integrity" "algorithm" "$METADATA_PATH")"
+          expected_hash="$(block_scalar "integrity" "value" "$METADATA_PATH")"
+          declared_copy="$(top_scalar "local_copy" "$METADATA_PATH")"
+
+          test "$schema_version" = "1" ||
+            fail "Unsupported constitution metadata schema_version: ${schema_version:-missing}"
+
+          [[ "$constitution_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.-]+)?$ ]] ||
+            fail "constitution.version must use a semantic version: ${constitution_version:-missing}"
+
+          [[ "$source_revision" =~ ^[0-9a-f]{40}$ ]] ||
+            fail "constitution.source.revision must be a 40-character lowercase Git commit SHA"
+
+          test "$integrity_algorithm" = "sha256" ||
+            fail "constitution.integrity.algorithm must be sha256"
+
+          [[ "$expected_hash" =~ ^[0-9a-f]{64}$ ]] ||
+            fail "constitution.integrity.value must be a 64-character lowercase SHA-256 hash"
+
+          test "$declared_copy" = "$CONSTITUTION_COPY" ||
+            fail "local_copy in $METADATA_PATH does not match the configured constitution copy path"
+
+          [[ "$source_url" == *"/${source_revision}/"* ]] ||
+            fail "constitution.source.canonical_url must contain the pinned source revision"
+
+          actual_hash="$(sha256sum "$CONSTITUTION_COPY" | awk '{print $1}')"
+          test "$actual_hash" = "$expected_hash" ||
+            fail "SHA-256 mismatch for $CONSTITUTION_COPY. Expected $expected_hash; got $actual_hash"
+
+          grep -qF "$CONSTITUTION_COPY" "$ROOT_AGENTS" ||
+            fail "$ROOT_AGENTS must reference the committed local constitution copy: $CONSTITUTION_COPY"
+
+          if test "$ENFORCE_AGENTS_STRUCTURE" = "true"; then
+            for heading in \
+              "## Required instruction bootstrap" \
+              "## Instruction precedence" \
+              "## Quality and validation" \
+              "## Definition of done"; do
+              grep -qF "$heading" "$ROOT_AGENTS" ||
+                fail "$ROOT_AGENTS is missing required section: $heading"
+            done
+          fi
+
+          if test "$ENFORCE_REPOSITORY_PROFILE" = "true"; then
+            if grep -nE '\[REQUIRED\]|REPLACE_WITH_[A-Z0-9_]+' \
+              "$ROOT_AGENTS" "$METADATA_PATH" "$CONSTITUTION_COPY"; then
+              fail "Required template placeholders remain in repository standards files"
+            fi
+          fi
+
+          for required_pattern in \
+            "/AGENTS.md" \
+            "/.agents/" \
+            "/.github/CODEOWNERS"; do
+            awk -v pattern="$required_pattern" '
+              $1 == pattern && NF >= 2 {
+                found = 1
+              }
+              END {
+                exit(found ? 0 : 1)
+              }
+            ' "$CODEOWNERS_PATH" ||
+              fail "$CODEOWNERS_PATH must assign at least one owner to ${required_pattern}"
+          done
+
+          {
+            echo "## Organization standards validation"
+            echo
+            echo "- Constitution version: \`$constitution_version\`"
+            echo "- Source revision: \`$source_revision\`"
+            echo "- Constitution SHA-256: \`$actual_hash\`"
+            echo "- Root instructions: \`$ROOT_AGENTS\`"
+            echo "- Code owners: \`$CODEOWNERS_PATH\`"
+          } >> "$GITHUB_STEP_SUMMARY"
