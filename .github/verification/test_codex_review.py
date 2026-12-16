@@ -54,6 +54,8 @@ class ReviewDecisionTests(unittest.TestCase):
                 "REVIEW_VERIFICATION_COMPONENT": "web",
                 "REVIEW_REQUIRED_CHECKS": "typecheck,unit",
                 "REVIEW_TARGET_BRANCHES": "main,staging",
+                "REVIEW_PUBLISHER_APP_SLUG": "",
+                "REVIEW_AUTHENTICATED_APP_SLUG": "",
                 "REVIEW_PROJECT_ROOT": str(self.root),
             },
         )
@@ -168,7 +170,7 @@ class ReviewDecisionTests(unittest.TestCase):
             "comment": {
                 "id": 42,
                 "user": {"type": "User", "login": "reviewer"},
-                "body": "/codex-review Which retry test should I run?",
+                "body": "/code-review Which retry test should I run?",
             },
             "repository": {"id": 23},
         }
@@ -176,15 +178,63 @@ class ReviewDecisionTests(unittest.TestCase):
     def test_follow_up_rejects_read_only_user_and_ignores_bot_and_issue_comments(self):
         event = self.discussion()
         with patch.object(review, "github", return_value={"permission": "read"}) as github:
-            self.assertIsNone(review.question_from_event(event, "example/service"))
+            self.assertIsNone(
+                review.question_from_event(event, "example/service", review.ReviewProfile.load().command)
+            )
             github.assert_called_once()
         event["comment"]["user"]["type"] = "Bot"
         with patch.object(review, "github") as github:
-            self.assertIsNone(review.question_from_event(event, "example/service"))
+            self.assertIsNone(
+                review.question_from_event(event, "example/service", review.ReviewProfile.load().command)
+            )
             event["comment"]["user"]["type"] = "User"
             event["issue"].pop("pull_request")
-            self.assertIsNone(review.question_from_event(event, "example/service"))
+            self.assertIsNone(
+                review.question_from_event(event, "example/service", review.ReviewProfile.load().command)
+            )
             github.assert_not_called()
+
+    def test_custom_command_controls_new_questions(self):
+        with (
+            patch.dict(os.environ, {"REVIEW_FOLLOW_UP_COMMAND": "/ask-review"}),
+            patch.object(review, "github", return_value={"permission": "write"}) as github,
+        ):
+            command = review.ReviewProfile.load().command
+            event = self.discussion()
+            self.assertIsNone(review.question_from_event(event, "example/service", command))
+            event["comment"]["body"] = "/ask-reviewer What should I check?"
+            self.assertIsNone(review.question_from_event(event, "example/service", command))
+            github.assert_not_called()
+            event["comment"]["body"] = "/ask-review What should I check?"
+            question = review.question_from_event(event, "example/service", command)
+            self.assertEqual(question["text"], "What should I check?")
+
+    def test_invalid_command_is_rejected(self):
+        for command in ("", "ask-review", "/ask review"):
+            with (
+                self.subTest(command=command),
+                patch.dict(os.environ, {"REVIEW_FOLLOW_UP_COMMAND": command}),
+                self.assertRaisesRegex(ValueError, "follow_up_command"),
+            ):
+                review.ReviewProfile.load()
+
+    def test_history_accepts_legacy_and_app_replies_for_current_revision(self):
+        snapshot = review.revision(self.pr)
+        marker = review.context_marker(snapshot)
+        comments = [
+            {"id": 41, "user": {"login": "reviewer"}, "body": "/codex-review Which test?"},
+            {"id": 43, "user": {"login": "reviewer"}, "body": "/ask-review Which fixture?"},
+        ]
+        for reply_id, question_id, author in (
+            (42, 41, "github-actions[bot]"),
+            (44, 43, "codon-review[bot]"),
+            (45, 43, "another-bot[bot]"),
+        ):
+            reply = f"<!-- codon-review-reply:{question_id} -->\n{marker}\nAnswer {reply_id}"
+            comments.append({"id": reply_id, "user": {"login": author}, "body": reply})
+        with patch.object(review, "github", return_value=[comments]):
+            history = review.conversation_history("example/service", snapshot, "codon-review[bot]")
+        self.assertEqual([item["question"] for item in history], ["Which test?", "Which fixture?"])
 
     def test_follow_up_uses_current_evidence_and_publishes_without_a_decision(self):
         event = self.discussion()
@@ -269,3 +319,40 @@ class ReviewDecisionTests(unittest.TestCase):
             with patch.object(review, "github", side_effect=[[[previous]], self.pr]) as github:
                 review.publish()
                 self.assertEqual(github.call_count, 2)
+
+    def test_app_creates_its_summary_then_updates_it(self):
+        request = {"snapshot": review.revision(self.pr), "body": review.MARKER + "\nCurrent review"}
+        legacy = {"id": 41, "user": {"login": "github-actions[bot]"}, "body": request["body"]}
+        app_comment = {**legacy, "id": 42, "user": {"login": "codon-review[bot]"}}
+        publication = base64.b64encode(json.dumps(request).encode()).decode()
+        with patch.dict(
+            os.environ,
+            {
+                "PUBLICATION": publication,
+                "REVIEW_PUBLISHER_APP_SLUG": "codon-review",
+                "REVIEW_AUTHENTICATED_APP_SLUG": "codon-review",
+            },
+        ):
+            with patch.object(review, "github", side_effect=[[[legacy]], self.pr, {}]) as github:
+                review.publish()
+                github.assert_called_with(
+                    "repos/example/service/issues/17/comments?per_page=100",
+                    method="POST",
+                    body={"body": request["body"]},
+                )
+            with patch.object(review, "github", side_effect=[[[legacy, app_comment]], self.pr, {}]) as github:
+                review.publish()
+                github.assert_called_with(
+                    "repos/example/service/issues/comments/42",
+                    method="PATCH",
+                    body={"body": request["body"]},
+                )
+
+    def test_configured_app_requires_a_matching_installation_token(self):
+        with (
+            patch.dict(os.environ, {"REVIEW_PUBLISHER_APP_SLUG": "codon-review"}),
+            patch.object(review, "github") as github,
+            self.assertRaisesRegex(ValueError, "installation token"),
+        ):
+            review.publish()
+        github.assert_not_called()
