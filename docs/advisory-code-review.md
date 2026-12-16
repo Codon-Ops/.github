@@ -98,10 +98,42 @@ publishing fails. The first review after the switch creates an app-authored summ
 reviews update that summary, and earlier GitHub Actions comments retain their original author.
 Callers with an empty app slug publish through `github-actions[bot]`.
 
-## 5. Run a hosted smoke test
+## 5. Opt in to Jira comments
+
+Set the caller's `jira_project_keys` input to a comma-separated list of approved uppercase Jira project
+keys. The publisher uses one issue key from the PR title or source branch. If the key is absent,
+ambiguous, outside the list, or moved, Jira publishing is skipped. The opt-in applies to successful
+GitHub publications of automatic decisions. PR follow-up replies stay on GitHub.
+
+In the calling repository's Actions settings, add `CODE_REVIEW_JIRA_CLOUD_ID` as a variable. Create a
+scoped API token for a dedicated Atlassian service account with `read:jira-user`, `read:jira-work`, and
+`write:jira-work`. Grant the account **Browse Projects**, **Add Comments**, and **Edit Own Comments**
+in the approved Jira projects. Save the token as the repository Actions secret
+`CODE_REVIEW_JIRA_API_TOKEN` and explicitly pass that named secret to the reusable workflow. The
+token authenticates only the Jira publishing job. See [Atlassian service account tokens](https://support.atlassian.com/user-management/docs/manage-api-tokens-for-service-accounts/).
+
+```yaml
+    with:
+      # Include the existing verification inputs here.
+      jira_project_keys: ENG
+    secrets:
+      CODE_REVIEW_JIRA_API_TOKEN: ${{ secrets.CODE_REVIEW_JIRA_API_TOKEN }}
+```
+
+Jira receives the advisory decision, commit, short summary, human checks, and GitHub review link.
+The publisher updates the same account's comment for that PR as the review changes. Jira publishing
+errors are visible in the Jira job and leave the GitHub review available. The publisher does not
+transition issues.
+
+## 6. Run a hosted smoke test
 
 1. Open a same-repository PR with a small synthetic change and explicit acceptance criteria. Verify the project checks and artifact names. Confirm that the bot comment and decision artifact refer to the current head, base and merge candidate.
 2. Post `/code-review In two paragraphs, explain what a human should verify.` from an account with repository write access. Use the configured command if it differs. Verify both paragraphs appear in a linked reply and the review decision stays in place. If the caller uses an app, verify both comments show that app as the author.
 3. Push a fix or update to the same PR. Check that the review comment updates for the new revision. Test a missing artifact or failing verification and confirm that the workflow requests human review. Confirm that spend appears under the project's OpenAI API project.
 
 Keep private inputs, customer records and credentials out of the change, PR description and review questions. Show only approved data in source context. Disable `CODEX_REVIEW_ENABLED` to stop new review calls. Update shared workflow pins through reviewed caller PRs and rerun the smoke test.
+
+For Jira, use a designated test issue in an approved project. Put its key in the PR title, confirm
+the ticket receives one comment after GitHub publishing, and push a small update. Verify the same
+Jira comment ID now refers to the new revision. A slash-command follow-up should leave the Jira
+comment alone.

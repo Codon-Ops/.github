@@ -24,7 +24,7 @@ class ReviewDecisionTests(unittest.TestCase):
         self.root = Path(work.name)
         self.pr = {
             "number": 17,
-            "head": {"sha": "b" * 40, "repo": {"id": 23}},
+            "head": {"sha": "b" * 40, "repo": {"id": 23}, "ref": "feature"},
             "base": {"sha": "a" * 40, "ref": "main"},
             "merge_commit_sha": "c" * 40,
             "body": "Preserve existing behavior",
@@ -56,6 +56,7 @@ class ReviewDecisionTests(unittest.TestCase):
                 "REVIEW_TARGET_BRANCHES": "main,staging",
                 "REVIEW_PUBLISHER_APP_SLUG": "",
                 "REVIEW_AUTHENTICATED_APP_SLUG": "",
+                "JIRA_PROJECT_KEYS": "",
                 "REVIEW_PROJECT_ROOT": str(self.root),
             },
         )
@@ -356,3 +357,121 @@ class ReviewDecisionTests(unittest.TestCase):
         ):
             review.publish()
         github.assert_not_called()
+
+    def test_jira_issue_keys_require_one_allowed_destination(self):
+        for title, branch, expected in (
+            ("CCE-42 Document the checks", "codex/CCE-42-docs", "CCE-42"),
+            ("Document the checks", "codex/CCE-42-docs", "CCE-42"),
+            ("Document the checks", "codex/docs", None),
+            ("CC-42 Document the checks", "codex/docs", None),
+            ("CCE-42 Document the checks", "codex/CCE-43-docs", None),
+            ("CCE-42 fits CC-99", "codex/docs", None),
+        ):
+            with self.subTest(title=title, branch=branch):
+                self.pr["title"] = title
+                self.pr["head"]["ref"] = branch
+                self.assertEqual(review.jira_issue_key(self.pr, "CCE"), expected)
+
+    def jira_publication(self):
+        self.pr["title"] = "CCE-42 Document the checks"
+        payload = {
+            "snapshot": review.revision(self.pr),
+            "jira_review": {
+                "decision": review.HUMAN,
+                "summary": "Verify retry behavior",
+                "human_checks": ["Run the retry test after the write commits"],
+            },
+        }
+        return {
+            "PUBLICATION": base64.b64encode(json.dumps(payload).encode()).decode(),
+            "REVIEW_COMMENT_ID": "41",
+            "JIRA_PROJECT_KEYS": "CCE",
+        }
+
+    def test_jira_creates_then_updates_only_its_own_comment_after_pagination(self):
+        env = self.jira_publication()
+        marker = review.jira_paragraph("Codex advisory review for example/service#17")
+        old_body = {"type": "doc", "version": 1, "content": [marker, review.jira_paragraph("Old revision")]}
+        same_title_by_human = {"id": "12", "author": {"accountId": "human"}, "body": old_body}
+        existing = {"id": "13", "author": {"accountId": "reviewer"}, "body": old_body}
+        issue = {"key": "CCE-42", "id": "10097"}
+        account = {"accountId": "reviewer"}
+        path = "issue/10097/comment"
+        with (
+            patch.dict(os.environ, env),
+            patch.object(review, "github", return_value=self.pr),
+            patch.object(
+                review,
+                "jira_request",
+                side_effect=[issue, account, {"comments": [same_title_by_human], "total": 1}, {}],
+            ) as jira,
+        ):
+            review.publish_jira()
+            document = jira.call_args.kwargs["body"]
+            jira.assert_called_with(path, method="POST", body=document)
+            self.assertIn("Run the retry test", json.dumps(document))
+            self.assertIn("https://github.com/example/service/pull/17#issuecomment-41", json.dumps(document))
+            jira.reset_mock()
+            jira.side_effect = [
+                issue,
+                account,
+                {"comments": [same_title_by_human], "total": 2},
+                {"comments": [existing], "total": 2},
+                {},
+            ]
+            review.publish_jira()
+            jira.assert_any_call(f"{path}?startAt=1&maxResults=50")
+            jira.assert_called_with(f"{path}/13", method="PUT", body=document)
+            jira.reset_mock()
+            jira.side_effect = [issue, account, {"comments": [{**existing, **document}], "total": 1}]
+            review.publish_jira()
+            self.assertEqual(jira.call_count, 3)
+
+    def test_jira_skips_moved_issue_and_stale_revision(self):
+        env = self.jira_publication()
+        changed = deepcopy(self.pr)
+        changed["head"]["sha"] = "e" * 40
+        issue = {"key": "CCE-42", "id": "10097"}
+        with patch.dict(os.environ, env), patch.object(review, "jira_request") as jira:
+            with patch.object(review, "github", return_value=changed):
+                review.publish_jira()
+            jira.assert_not_called()
+            jira.return_value = {"key": "CC-42", "id": "10097"}
+            with patch.object(review, "github", return_value=self.pr):
+                review.publish_jira()
+            jira.assert_called_once_with("issue/CCE-42?fields=project")
+            jira.reset_mock()
+            jira.side_effect = [issue, {"accountId": "reviewer"}, {"comments": [], "total": 0}]
+            with patch.object(review, "github", side_effect=[self.pr, changed]):
+                review.publish_jira()
+            self.assertEqual(jira.call_count, 3)
+
+    def test_automatic_publication_exposes_jira_data_only_when_enabled(self):
+        metadata = self.prepare()
+        (self.directory / "result.json").write_text(
+            json.dumps({"decision": review.PASS, "summary": "Ready for validation", "findings": []})
+        )
+        env = {
+            "GITHUB_STEP_SUMMARY": str(self.root / "summary"),
+            "GITHUB_RUN_ID": "101",
+            "MODEL_OUTCOME": "success",
+        }
+        for projects in ("", "CCE"):
+            with (
+                self.subTest(projects=projects),
+                patch.dict(os.environ, {**env, "JIRA_PROJECT_KEYS": projects}),
+            ):
+                with patch.object(review, "write_output") as output:
+                    review.finish(self.directory)
+                    publication = output.call_args.kwargs["publication"]
+                payload = json.loads(base64.b64decode(publication))
+                self.assertEqual(payload["snapshot"], metadata["snapshot"])
+                self.assertEqual("jira_review" in payload, bool(projects))
+                if projects:
+                    with (
+                        patch.dict(os.environ, {"PUBLICATION": publication}),
+                        patch.object(review, "github", side_effect=[[], self.pr, {"id": 41}]),
+                        patch.object(review, "write_output") as output,
+                    ):
+                        review.publish()
+                    output.assert_called_once_with(review_comment_id="41")

@@ -11,6 +11,9 @@ import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.error import HTTPError
+from urllib.request import HTTPRedirectHandler, Request, build_opener
+from uuid import UUID
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
@@ -477,6 +480,12 @@ def finish(directory: Path) -> None:
         result = classify(metadata, output, model_ok)
         body = render(metadata, result)
         decision = result["decision"]
+        if os.environ.get("JIRA_PROJECT_KEYS"):
+            publication["jira_review"] = {
+                "decision": decision,
+                "summary": result["summary"],
+                "human_checks": [finding["human_check"] for finding in result["findings"]],
+            }
         evidence = {key: value for key, value in metadata.items() if key not in {"files", "handoff"}}
         evidence.update(schema_version=1, **result)
         (directory / "decision.json").write_text(json.dumps(evidence, indent=2) + "\n")
@@ -521,9 +530,133 @@ def publish() -> None:
         print("Review superseded by an updated pull request.")
         return
     if existing:
-        github(f"repos/{repo}/issues/comments/{existing['id']}", method="PATCH", body={"body": body})
+        posted = github(f"repos/{repo}/issues/comments/{existing['id']}", method="PATCH", body={"body": body})
     else:
-        github(comments_path, method="POST", body={"body": body})
+        posted = github(comments_path, method="POST", body={"body": body})
+    if "jira_review" in payload:
+        write_output(review_comment_id=str(posted["id"]))
+
+
+def jira_issue_key(pr: dict, allowed_projects: str) -> str | None:
+    """Accept a single unambiguous issue key from the PR title and source branch."""
+    projects = {key.strip() for key in allowed_projects.split(",")}
+    if any(not re.fullmatch(r"[A-Z][A-Z0-9_]*", key) for key in projects):
+        raise ValueError("jira_project_keys must contain uppercase Jira project keys")
+    pattern = r"(?<![A-Za-z0-9_])[A-Z][A-Z0-9_]*-[1-9][0-9]*(?![A-Za-z0-9_])"
+    keys = set(re.findall(pattern, pr["title"])) | set(re.findall(pattern, pr["head"]["ref"]))
+    if len(keys) != 1:
+        return None
+    key = next(iter(keys))
+    return key if key.partition("-")[0] in projects else None
+
+
+class NoJiraRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl) -> None:
+        """Keep the credential on the configured Atlassian API origin."""
+
+
+def jira_request(path: str, *, method: str = "GET", body: dict | None = None) -> dict:
+    """Call the Jira Cloud gateway without logging response bodies or credentials."""
+    cloud_id = str(UUID(os.environ["JIRA_CLOUD_ID"]))
+    token = os.environ["JIRA_API_TOKEN"].strip()
+    if not token:
+        raise ValueError("Jira publishing requires CODE_REVIEW_JIRA_API_TOKEN")
+    request = Request(
+        f"https://api.atlassian.com/ex/jira/{cloud_id}/rest/api/3/{path}",
+        data=json.dumps(body).encode() if body is not None else None,
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+        },
+        method=method,
+    )
+    with build_opener(NoJiraRedirect()).open(request, timeout=20) as response:
+        return json.load(response)
+
+
+def jira_paragraph(text: str, link: str | None = None) -> dict:
+    """Render inert text, with an optional link to the published GitHub review."""
+    node = {"type": "text", "text": text}
+    if link:
+        node["marks"] = [{"type": "link", "attrs": {"href": link}}]
+    return {"type": "paragraph", "content": [node]}
+
+
+def find_jira_comment(path: str, account_id: str, marker: dict) -> dict | None:
+    """Find this account's existing review for the PR across Jira comment pages."""
+    offset = 0
+    while True:
+        page = jira_request(f"{path}?startAt={offset}&maxResults=50")
+        comments = page["comments"]
+        for comment in comments:
+            content = (comment.get("body") or {}).get("content", [])
+            if (comment.get("author") or {}).get("accountId") == account_id and content[:1] == [marker]:
+                return comment
+        offset += len(comments)
+        if offset >= page["total"]:
+            return None
+        if not comments:
+            raise ValueError("Jira comment pagination did not advance")
+
+
+def publish_jira() -> None:
+    """Mirror an already-published automatic decision to the associated Jira issue."""
+    payload = json.loads(base64.b64decode(os.environ["PUBLICATION"], validate=True))
+    if "jira_review" not in payload:
+        return
+    snapshot = payload["snapshot"]
+    repo = os.environ["GITHUB_REPOSITORY"]
+    number = snapshot["number"]
+    pr_path = f"repos/{repo}/pulls/{number}"
+    branches = ReviewProfile.load().branches
+    pr = github(pr_path)
+    if not is_current(pr, snapshot, branches):
+        print("Jira publication skipped because the PR revision changed.")
+        return
+    key = jira_issue_key(pr, os.environ["JIRA_PROJECT_KEYS"])
+    if not key:
+        print("Jira publication skipped because no single allowed issue key was found.")
+        return
+
+    review_comment_id = os.environ["REVIEW_COMMENT_ID"]
+    if not re.fullmatch(r"[1-9][0-9]*", review_comment_id):
+        raise ValueError("Missing GitHub review comment ID")
+    link = f"https://github.com/{repo}/pull/{number}#issuecomment-{review_comment_id}"
+    result = payload["jira_review"]
+    marker = jira_paragraph(f"Codex advisory review for {repo}#{number}")
+    content = [
+        marker,
+        jira_paragraph(f"{result['decision']} · commit {snapshot['head']}"),
+        jira_paragraph(result["summary"]),
+        *(jira_paragraph(f"Human check: {check}") for check in result["human_checks"]),
+        jira_paragraph("Open the GitHub review", link),
+    ]
+    document = {"type": "doc", "version": 1, "content": content}
+    issue = jira_request(f"issue/{key}?fields=project")
+    if issue["key"] != key:
+        print("Jira publication skipped because the issue key has changed.")
+        return
+    issue_id = str(issue["id"])
+    if not re.fullmatch(r"[1-9][0-9]*", issue_id):
+        raise ValueError("Invalid Jira issue ID")
+    path = f"issue/{issue_id}/comment"
+    account_id = jira_request("myself")["accountId"]
+    existing = find_jira_comment(path, account_id, marker)
+    if existing and existing["body"] == document:
+        print(f"Jira review comment on {key} already matches this decision.")
+        return
+    if not is_current(github(pr_path), snapshot, branches):
+        print("Jira publication skipped because the PR revision changed.")
+        return
+    if existing:
+        comment_id = str(existing["id"])
+        if not re.fullmatch(r"[1-9][0-9]*", comment_id):
+            raise ValueError("Invalid Jira comment ID")
+        jira_request(f"{path}/{comment_id}", method="PUT", body={"body": document})
+    else:
+        jira_request(path, method="POST", body={"body": document})
+    print(f"Published the advisory review to {key}.")
 
 
 if __name__ == "__main__":
@@ -535,7 +668,13 @@ if __name__ == "__main__":
                 finish(Path(sys.argv[2]))
             case "publish":
                 publish()
+            case "publish-jira":
+                publish_jira()
             case _:
                 raise ValueError("Unknown review operation")
+    except HTTPError as error:
+        sys.exit(
+            f"Jira publishing request failed with HTTP {error.code}. Check the Jira token, site, and permissions."
+        )
     except (KeyError, OSError, ValueError, subprocess.SubprocessError):
         sys.exit("Advisory review operation could not finish. Check workflow configuration and permissions.")
