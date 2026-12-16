@@ -1,6 +1,6 @@
 # Enable advisory Codex review in a Codon repository
 
-The [shared workflow](../.github/workflows/codex-review-reusable.yml) reviews a PR after its verification workflow completes. It posts one revision-bound `PASS` or `HUMAN_REVIEW_REQUIRED` comment and answers `/codex-review` questions from humans with repository write access. A human decides whether to merge.
+The [shared workflow](../.github/workflows/codex-review-reusable.yml) reviews a PR after its verification workflow completes. It posts one revision-bound `PASS` or `HUMAN_REVIEW_REQUIRED` comment and answers `/code-review` questions from humans with repository write access. A human decides whether to merge.
 
 ## 1. Connect the project's verification workflow
 
@@ -70,10 +70,38 @@ The caller claims still identify the consuming repository and workflow path when
 
 For exact steps, see [OpenAI workload identity for GitHub Actions](https://developers.openai.com/api/docs/guides/workload-identity-federation/github-actions) and [GitHub OIDC with reusable workflows](https://docs.github.com/en/actions/how-tos/secure-your-work/security-harden-deployments/oidc-with-reusable-workflows).
 
-## 4. Run a hosted smoke test
+## 4. Configure the comment author and command
+
+By default, replies use the slash command `/code-review` followed by a space and a question. Set the
+`follow_up_command` input to choose a different command, such as `/ask-review`. Use lowercase letters,
+digits, and hyphens after the leading slash. An existing caller can set `/codex-review` explicitly
+when it upgrades. The command is checked on new comments, and replies from earlier commands can
+still provide context for the same reviewed revision.
+
+To post as an organization-owned GitHub App, install it on the consumer repository with
+**Pull requests: Read and write**. Set the org Actions variable `CODE_REVIEW_APP_CLIENT_ID` and the
+org Actions secret `CODE_REVIEW_APP_PRIVATE_KEY` for the selected consumer repositories. Add
+`publisher_app_slug` under the caller job's `with` and pass the private key in the job's `secrets` map.
+
+```yaml
+    with:
+      # Include the existing verification inputs here.
+      publisher_app_slug: your-review-app
+      follow_up_command: /code-review
+    secrets:
+      CODE_REVIEW_APP_PRIVATE_KEY: ${{ secrets.CODE_REVIEW_APP_PRIVATE_KEY }}
+```
+
+Use the slug from the App's GitHub URL, without `[bot]`. The publisher requests a short-lived token for
+the calling repository and checks that it belongs to the configured app. If the app is unavailable,
+publishing fails. The first review after the switch creates an app-authored summary. Subsequent
+reviews update that summary, and earlier GitHub Actions comments retain their original author.
+Callers with an empty app slug publish through `github-actions[bot]`.
+
+## 5. Run a hosted smoke test
 
 1. Open a same-repository PR with a small synthetic change and explicit acceptance criteria. Verify the project checks and artifact names. Confirm that the bot comment and decision artifact refer to the current head, base and merge candidate.
-2. Post `/codex-review In two paragraphs, explain what a human should verify.` from an account with repository write access. Verify both paragraphs appear in a linked reply and the review decision stays in place.
+2. Post `/code-review In two paragraphs, explain what a human should verify.` from an account with repository write access. Use the configured command if it differs. Verify both paragraphs appear in a linked reply and the review decision stays in place. If the caller uses an app, verify both comments show that app as the author.
 3. Push a fix or update to the same PR. Check that the review comment updates for the new revision. Test a missing artifact or failing verification and confirm that the workflow requests human review. Confirm that spend appears under the project's OpenAI API project.
 
 Keep private inputs, customer records and credentials out of the change, PR description and review questions. Show only approved data in source context. Disable `CODEX_REVIEW_ENABLED` to stop new review calls. Update shared workflow pins through reviewed caller PRs and rerun the smoke test.

@@ -20,7 +20,8 @@ MODEL_LIMIT = 96_000
 PASS = "PASS"
 HUMAN = "HUMAN_REVIEW_REQUIRED"
 MARKER = "<!-- codon-advisory-review-v1 -->"
-QUESTION_PREFIX = "/codex-review "
+COMMAND = re.compile(r"/[a-z0-9][a-z0-9-]*")
+ACTIONS_BOT = "github-actions[bot]"
 SHA = re.compile(r"[0-9a-f]{40}")
 RESTRICTED = re.compile(
     r"^\.github/|^\.agents/|(^|/)(AGENTS\.md|CODEOWNERS|\.env[^/]*|credentials[^/]*|"
@@ -41,6 +42,12 @@ class ReviewProfile:
     component: str
     checks: tuple[str, ...]
     branches: tuple[str, ...]
+    command: str
+    app_slug: str
+
+    @property
+    def bot_login(self) -> str:
+        return f"{self.app_slug}[bot]" if self.app_slug else ACTIONS_BOT
 
     @classmethod
     def load(cls) -> ReviewProfile:
@@ -49,7 +56,15 @@ class ReviewProfile:
         component = os.environ["REVIEW_VERIFICATION_COMPONENT"]
         checks = tuple(part.strip() for part in os.environ["REVIEW_REQUIRED_CHECKS"].split(","))
         branches = tuple(part.strip() for part in os.environ["REVIEW_TARGET_BRANCHES"].split(","))
+        command = os.environ.get("REVIEW_FOLLOW_UP_COMMAND", "/code-review")
+        app_slug = os.environ.get("REVIEW_PUBLISHER_APP_SLUG", "")
         slug = r"[a-z0-9][a-z0-9_-]{0,62}"
+        if not COMMAND.fullmatch(command):
+            raise ValueError(
+                "follow_up_command must be a slash command using lowercase letters, digits, or hyphens"
+            )
+        if app_slug and (not re.fullmatch(r"[a-z0-9][a-z0-9-]*", app_slug) or app_slug == "github-actions"):
+            raise ValueError("publisher_app_slug must be the slug of a custom GitHub App")
         if not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*\.ya?ml", workflow):
             raise ValueError("verification_workflow must be a workflow filename")
         if not re.fullmatch(slug, component):
@@ -58,7 +73,7 @@ class ReviewProfile:
             raise ValueError("required_checks must contain unique check IDs")
         if any(not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_./-]*", branch) for branch in branches):
             raise ValueError("target_branches must contain branch names")
-        return cls(workflow, component, checks, branches)
+        return cls(workflow, component, checks, branches, command, app_slug)
 
 
 def github(path: str, *, method: str = "GET", body: dict | None = None, pages: bool = False):
@@ -128,21 +143,22 @@ def complete_patch(file: dict) -> bool:
     )
 
 
-def question_from_event(event: dict, repo: str) -> dict | None:
+def question_from_event(event: dict, repo: str, command: str) -> dict | None:
     """Accept an explicit PR question only from a human with repository write access."""
     comment = event.get("comment", {})
     user = comment.get("user", {})
     body = comment.get("body", "")
     issue = event.get("issue", {})
+    prefix = command + " "
     if (
         event.get("action") != "created"
         or not issue.get("pull_request")
         or user.get("type") != "User"
-        or not body.startswith(QUESTION_PREFIX)
+        or not body.startswith(prefix)
         or not re.fullmatch(r"[A-Za-z0-9-]{1,39}", user.get("login", ""))
     ):
         return None
-    question = body.removeprefix(QUESTION_PREFIX).strip()
+    question = body.removeprefix(prefix).strip()
     if not question or len(question) > 2000 or SECRET.search(question):
         return None
     permissions = github(f"repos/{repo}/collaborators/{user['login']}/permission")
@@ -165,7 +181,7 @@ def context_marker(snapshot: dict) -> str:
     return f"<!-- codon-review-context:{digest(json.dumps(snapshot, sort_keys=True))} -->"
 
 
-def conversation_history(repo: str, snapshot: dict) -> list[dict]:
+def conversation_history(repo: str, snapshot: dict, bot_login: str) -> list[dict]:
     """Use bounded prior bot replies and their paired questions for this revision."""
     pages = github(f"repos/{repo}/issues/{snapshot['number']}/comments?per_page=100", pages=True)
     comments = {comment["id"]: comment for page in pages for comment in page if comment["body"]}
@@ -173,15 +189,14 @@ def conversation_history(repo: str, snapshot: dict) -> list[dict]:
     history = []
     for comment in reversed(list(comments.values())):
         body = comment["body"]
-        if comment["user"]["login"] != "github-actions[bot]" or marker not in body:
+        if comment["user"]["login"] not in {bot_login, ACTIONS_BOT} or marker not in body:
             continue
         reply = re.match(r"<!-- codon-review-reply:(\d+) -->\n", body)
         if reply:
-            question = comments.get(int(reply[1]), {}).get("body", "")
-            if question.startswith(QUESTION_PREFIX):
-                history.append(
-                    {"question": question.removeprefix(QUESTION_PREFIX)[:2000], "answer": body[:2500]}
-                )
+            command, _, question = comments.get(int(reply[1]), {}).get("body", "").partition(" ")
+            question = question.strip()
+            if COMMAND.fullmatch(command) and 0 < len(question) <= 2000 and not SECRET.search(question):
+                history.append({"question": question, "answer": body[:2500]})
         elif body.startswith(MARKER + "\n"):
             history.append({"review": body[:2500]})
         if len(history) == 5:
@@ -198,7 +213,7 @@ def prepare(directory: Path) -> None:
     run = event.get("workflow_run")
     question = None
     if run is None:
-        question = question_from_event(event, repo)
+        question = question_from_event(event, repo, profile.command)
         if question is None:
             return
         number = question["number"]
@@ -299,7 +314,7 @@ def prepare(directory: Path) -> None:
     }
     if question:
         context["question"] = question["text"]
-        context["previous_conversation"] = conversation_history(repo, snapshot)
+        context["previous_conversation"] = conversation_history(repo, snapshot, profile.bot_login)
     material = json.dumps(context, ensure_ascii=False)
     if len(material.encode()) > MODEL_LIMIT or SECRET.search(material.replace('\\"', '"')):
         handoff(
@@ -474,6 +489,9 @@ def finish(directory: Path) -> None:
 
 def publish() -> None:
     """Update the bot's summary after confirming the current PR identity."""
+    profile = ReviewProfile.load()
+    if profile.app_slug != os.environ.get("REVIEW_AUTHENTICATED_APP_SLUG", ""):
+        raise ValueError("The installation token does not match publisher_app_slug")
     payload = json.loads(base64.b64decode(os.environ["PUBLICATION"], validate=True))
     snapshot, body = payload["snapshot"], payload["body"]
     repo = os.environ["GITHUB_REPOSITORY"]
@@ -494,12 +512,12 @@ def publish() -> None:
             comment
             for page in pages
             for comment in page
-            if comment["user"]["login"] == "github-actions[bot]"
+            if comment["user"]["login"] == profile.bot_login
             and (comment["body"] or "").startswith(marker + "\n")
         ),
         None,
     )
-    if not is_current(github(pr_path), snapshot, ReviewProfile.load().branches):
+    if not is_current(github(pr_path), snapshot, profile.branches):
         print("Review superseded by an updated pull request.")
         return
     if existing:
