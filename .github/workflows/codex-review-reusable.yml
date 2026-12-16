@@ -31,9 +31,16 @@ on:
         description: GitHub App slug for comment publishing. Leave empty to use GitHub Actions.
         type: string
         default: ''
+      jira_project_keys:
+        description: Comma-separated Jira project keys allowed for publishing. Empty disables Jira.
+        type: string
+        default: ''
     secrets:
       CODE_REVIEW_APP_PRIVATE_KEY:
         description: Private key for the configured publisher GitHub App.
+        required: false
+      CODE_REVIEW_JIRA_API_TOKEN:
+        description: Scoped Jira service account token for issue comments.
         required: false
     outputs:
       decision:
@@ -49,6 +56,7 @@ env:
   REVIEW_TARGET_BRANCHES: ${{ inputs.target_branches }}
   REVIEW_FOLLOW_UP_COMMAND: ${{ inputs.follow_up_command }}
   REVIEW_PUBLISHER_APP_SLUG: ${{ inputs.publisher_app_slug }}
+  JIRA_PROJECT_KEYS: ${{ inputs.jira_project_keys }}
 
 jobs:
   review:
@@ -137,6 +145,8 @@ jobs:
     if: ${{ !cancelled() && needs.review.outputs.publication != '' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    outputs:
+      review_comment_id: ${{ steps.github_publish.outputs.review_comment_id }}
     permissions:
       contents: read
       pull-requests: write
@@ -161,8 +171,39 @@ jobs:
           private-key: ${{ secrets.CODE_REVIEW_APP_PRIVATE_KEY }}
           permission-pull-requests: write
       - name: Publish current review to GitHub
+        id: github_publish
         env:
           GH_TOKEN: ${{ inputs.publisher_app_slug == '' && github.token || steps.app_token.outputs.token }}
           REVIEW_AUTHENTICATED_APP_SLUG: ${{ steps.app_token.outputs.app-slug }}
           PUBLICATION: ${{ needs.review.outputs.publication }}
         run: python3 -I shared-review/.github/verification/review/review.py publish
+
+  publish-jira:
+    needs: [review, publish]
+    if: >-
+      inputs.jira_project_keys != '' &&
+      needs.review.outputs.decision != '' &&
+      needs.publish.outputs.review_comment_id != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Check out the pinned Jira publisher
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          persist-credentials: false
+          path: shared-review
+          sparse-checkout-cone-mode: false
+          sparse-checkout: /.github/verification/review/
+      - name: Publish advisory decision to Jira
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PUBLICATION: ${{ needs.review.outputs.publication }}
+          REVIEW_COMMENT_ID: ${{ needs.publish.outputs.review_comment_id }}
+          JIRA_CLOUD_ID: ${{ vars.CODE_REVIEW_JIRA_CLOUD_ID }}
+          JIRA_API_TOKEN: ${{ secrets.CODE_REVIEW_JIRA_API_TOKEN }}
+        run: python3 -I shared-review/.github/verification/review/review.py publish-jira
