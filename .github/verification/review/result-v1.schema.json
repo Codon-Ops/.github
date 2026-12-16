@@ -1,0 +1,23 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["decision", "summary", "findings"],
+  "properties": {
+    "decision": {"type": "string", "enum": ["PASS", "HUMAN_REVIEW_REQUIRED"]},
+    "summary": {"type": "string"},
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["rule", "path", "impact", "human_check"],
+        "properties": {
+          "rule": {"type": "string", "enum": ["CORRECTNESS", "REQUIREMENTS", "MAINTAINABILITY", "STANDARDS", "VALIDATION", "SENSITIVE_CHANGE"]},
+          "path": {"type": "string"},
+          "impact": {"type": "string"},
+          "human_check": {"type": "string"}
+        }
+      }
+    }
+  }
+}

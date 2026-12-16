@@ -1,0 +1,145 @@
+name: Codex advisory review
+
+on:
+  workflow_call:
+    inputs:
+      verification_workflow:
+        description: Filename of the caller's verification workflow.
+        type: string
+        default: verification.yml
+      verification_component:
+        description: Component ID used in the verification artifact names.
+        type: string
+        required: true
+      required_checks:
+        description: Comma-separated check IDs that must produce evidence.
+        type: string
+        required: true
+      target_branches:
+        description: Comma-separated PR target branches.
+        type: string
+        default: main
+      source_paths:
+        description: Newline-separated sparse checkout paths for approved default-branch context.
+        type: string
+        default: ''
+    outputs:
+      decision:
+        description: Advisory decision for automatic reviews. Follow-ups return an empty value.
+        value: ${{ jobs.review.outputs.decision }}
+
+permissions: {}
+
+env:
+  REVIEW_VERIFICATION_WORKFLOW: ${{ inputs.verification_workflow }}
+  REVIEW_VERIFICATION_COMPONENT: ${{ inputs.verification_component }}
+  REVIEW_REQUIRED_CHECKS: ${{ inputs.required_checks }}
+  REVIEW_TARGET_BRANCHES: ${{ inputs.target_branches }}
+
+jobs:
+  review:
+    if: >-
+      vars.CODEX_REVIEW_ENABLED == 'true' &&
+      ((github.event_name == 'workflow_run' && github.event.workflow_run.event == 'pull_request' &&
+        github.event.workflow_run.head_repository.id == github.event.repository.id) ||
+       (github.event_name == 'issue_comment' && github.event.issue.pull_request &&
+        github.event.comment.user.type == 'User' && startsWith(github.event.comment.body, '/codex-review ')))
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      pull-requests: read
+      actions: read
+      id-token: write
+    outputs:
+      decision: ${{ steps.result.outputs.decision }}
+      publication: ${{ steps.result.outputs.publication }}
+    steps:
+      - name: Check out the pinned review policy and implementation
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          persist-credentials: false
+          path: shared-review
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /AGENTS-CONSTITUTION.md
+            /.github/verification/review/
+      - name: Check out caller default-branch context
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          path: review-project
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /AGENTS.md
+            ${{ inputs.source_paths }}
+      - name: Prepare current PR review
+        id: prepare
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REVIEW_PROJECT_ROOT: ${{ github.workspace }}/review-project
+        run: python3 -I shared-review/.github/verification/review/review.py prepare "$RUNNER_TEMP/codex-review"
+      - name: Review with Codex
+        id: codex
+        if: steps.prepare.outputs.invoke == 'true' && vars.CODEX_REVIEW_MODEL != ''
+        continue-on-error: true
+        timeout-minutes: 9
+        uses: openai/codex-action@7c536bb5d85a1862fb9196883f1e73ac7f857114 # v1.15
+        with:
+          github-oidc: 'true'
+          identity-provider-id: ${{ vars.OPENAI_IDENTITY_PROVIDER_ID }}
+          service-account-id: ${{ vars.OPENAI_SERVICE_ACCOUNT_ID }}
+          oidc-audience: ${{ vars.OPENAI_WIF_AUDIENCE || 'https://api.openai.com' }}
+          codex-version: '0.172.0'
+          model: ${{ vars.CODEX_REVIEW_MODEL }}
+          effort: medium
+          permission-profile: ':read-only'
+          safety-strategy: drop-sudo
+          codex-args: '["--ephemeral"]'
+          working-directory: ${{ runner.temp }}/codex-review
+          prompt-file: ${{ runner.temp }}/codex-review/prompt.md
+          output-schema-file: ${{ runner.temp }}/codex-review/schema.json
+          output-file: ${{ runner.temp }}/codex-review/result.json
+      - name: Classify and render review
+        id: result
+        if: ${{ !cancelled() && steps.prepare.outputs.prepared == 'true' }}
+        env:
+          MODEL_OUTCOME: ${{ steps.codex.outcome }}
+        run: python3 -I shared-review/.github/verification/review/review.py finish "$RUNNER_TEMP/codex-review"
+      - name: Retain the validated decision
+        if: ${{ !cancelled() && steps.result.outcome == 'success' && steps.result.outputs.decision != '' }}
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: codex-review-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/codex-review/decision.json
+          if-no-files-found: error
+          retention-days: 90
+
+  publish:
+    needs: review
+    if: ${{ !cancelled() && needs.review.outputs.publication != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - name: Check out the pinned publisher
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          persist-credentials: false
+          path: shared-review
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /AGENTS-CONSTITUTION.md
+            /.github/verification/review/
+      - name: Publish current review to GitHub
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PUBLICATION: ${{ needs.review.outputs.publication }}
+        run: python3 -I shared-review/.github/verification/review/review.py publish
