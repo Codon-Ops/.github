@@ -20,6 +20,7 @@ ROOT = HERE.parents[2]
 POLICY = HERE / "baseline-v1.md"
 SCHEMA = HERE / "result-v1.schema.json"
 MODEL_LIMIT = 96_000
+LISTED = 20
 PASS = "PASS"
 HUMAN = "HUMAN_REVIEW_REQUIRED"
 MARKER = "<!-- codon-advisory-review-v1 -->"
@@ -144,6 +145,37 @@ def complete_patch(file: dict) -> bool:
         sum(line.startswith("+") for line in lines) == additions
         and sum(line.startswith("-") for line in lines) == deletions
     )
+
+
+def review_order(file: dict) -> int:
+    """Read source first, then tests, then prose and generated files."""
+    name = file["filename"].lower()
+    if re.search(r"\.(md|mdx|txt|rst|lock|snap|svg|csv)$|(^|/)package-lock\.json$", name):
+        return 2
+    return 1 if re.search(r"(^|/)(tests?|__tests__|e2e|fixtures)/|(^|/)test_|[._-](test|spec)\.", name) else 0
+
+
+def split_changes(files: list[dict], budget: int) -> tuple[list[dict], list[dict]]:
+    """Separate the changes Codex may read from the ones a human has to read, with the reason."""
+    shown, left_out = [], []
+    for file in sorted(files, key=review_order):
+        change = {key: file.get(key) for key in ("filename", "previous_filename", "status", "patch")}
+        text = json.dumps(change, ensure_ascii=False)
+        size = len(text.encode()) + 2
+        if any(RESTRICTED.search(path) for path in (file["filename"], file.get("previous_filename")) if path):
+            reason = "workflow, policy, or credential-related file"
+        elif not complete_patch(file):
+            reason = "no complete textual diff"
+        elif SECRET.search(text.replace('\\"', '"')):
+            reason = "credential-like text"
+        elif size > budget:
+            reason = "over the context limit"
+        else:
+            budget -= size
+            shown.append(change)
+            continue
+        left_out.append({"path": file["filename"], "reason": reason})
+    return shown, left_out
 
 
 def question_from_event(event: dict, repo: str, command: str) -> dict | None:
@@ -295,29 +327,40 @@ def prepare(directory: Path) -> None:
         return
     files = github(f"repos/{repo}/pulls/{pr['number']}/files?per_page=100")
     paths = [path for file in files for path in (file["filename"], file.get("previous_filename")) if path]
-    if any(RESTRICTED.search(path) for path in paths):
-        handoff(
-            "Inspect changes to workflow, policy, or credential-related files and verify them with the owning team."
-        )
-        return
-    if len(files) != pr["changed_files"] or any(not complete_patch(file) for file in files):
-        handoff(
-            "A complete textual diff is unavailable. Inspect the full change, including binary or omitted files."
-        )
+    if len(files) != pr["changed_files"]:
+        handoff("GitHub did not return every changed file. Inspect the full change.")
         return
 
     context = {
         "title": pr["title"],
         "requirements": pr["body"] or "",
         "passing_checks": profile.checks,
-        "changes": [
-            {key: file.get(key) for key in ("filename", "previous_filename", "status", "patch")}
-            for file in files
-        ],
+        "changes": [],
+        "not_shown": [],
     }
     if question:
         context["question"] = question["text"]
         context["previous_conversation"] = conversation_history(repo, snapshot, profile.bot_login)
+    # Reserve room for every file name and reason, so the final list always fits.
+    reserved = [{"path": path, "reason": "workflow, policy, or credential-related file"} for path in paths]
+    fixed = len(json.dumps({**context, "not_shown": reserved}, ensure_ascii=False).encode())
+    context["changes"], context["not_shown"] = split_changes(files, MODEL_LIMIT - fixed)
+    left_out = context["not_shown"]
+    if not context["changes"]:
+        reasons = {item["reason"] for item in left_out}
+        if "workflow, policy, or credential-related file" in reasons:
+            handoff(
+                "Inspect changes to workflow, policy, or credential-related files and verify them with the owning team."
+            )
+        elif "no complete textual diff" in reasons:
+            handoff(
+                "A complete textual diff is unavailable. Inspect the full change, including binary or omitted files."
+            )
+        else:
+            handoff(
+                "The PR exceeds the context limit or includes credential-like text. Inspect the change manually."
+            )
+        return
     material = json.dumps(context, ensure_ascii=False)
     if len(material.encode()) > MODEL_LIMIT or SECRET.search(material.replace('\\"', '"')):
         handoff(
@@ -336,6 +379,11 @@ def prepare(directory: Path) -> None:
         if question
         else "Review whether this PR is ready for testing and validation. "
     )
+    if left_out:
+        task += (
+            "The files in not_shown also changed and were withheld from you for the stated reason. A human "
+            "reviews them. Judge the changes you can read and do not report the withheld ones as missing. "
+        )
     (directory / "prompt.md").write_text(
         task + "Apply the baseline first. "
         "Use the constitution and repository standards for Codon-specific requirements. "
@@ -346,6 +394,8 @@ def prepare(directory: Path) -> None:
     )
     metadata.pop("handoff")
     metadata["files"] = paths
+    metadata["changed_files"] = [file["filename"] for file in files]
+    metadata["left_out"] = left_out
     (directory / "metadata.json").write_text(json.dumps(metadata))
     write_output(invoke="true")
 
@@ -385,6 +435,18 @@ def valid_result(result: dict, paths: list[str]) -> bool:
     )
 
 
+def with_coverage(result: dict, metadata: dict) -> dict:
+    """Keep a human on every file Codex did not read, whatever it decided about the rest."""
+    left_out = metadata.get("left_out")
+    if not left_out:
+        return result
+    total = len(metadata["changed_files"])
+    summary = result["summary"]
+    if result["decision"] == PASS:
+        summary = f"Codex raised no concern in the {total - len(left_out)} files it read. {summary}"
+    return {**result, "decision": HUMAN, "summary": summary, "left_out": left_out}
+
+
 def classify(metadata: dict, output: Path, model_ok: bool) -> dict:
     """Produce a conservative handoff when the model or evidence is incomplete."""
     if "handoff" in metadata:
@@ -394,7 +456,7 @@ def classify(metadata: dict, output: Path, model_ok: bool) -> dict:
             if output.stat().st_size <= 24_000:
                 result = json.loads(output.read_text())
                 if valid_result(result, metadata["files"]):
-                    return result
+                    return with_coverage(result, metadata)
         except (OSError, ValueError):
             pass
     return {
@@ -435,6 +497,11 @@ def render(metadata: dict, result: dict) -> str:
             f"- **{finding['rule']}**{location} — {markdown(finding['impact'])} "
             f"**Human check** — {markdown(finding['human_check'])}"
         )
+    if left_out := result.get("left_out"):
+        lines += ["", f"**Not read by Codex, review by hand** ({len(left_out)} changed files)"]
+        lines += [f"- {markdown(item['path'])} — {item['reason']}" for item in left_out[:LISTED]]
+        if len(left_out) > LISTED:
+            lines.append(f"- and {len(left_out) - LISTED} more")
     return "\n".join(lines) + "\n"
 
 
@@ -455,6 +522,8 @@ def render_reply(metadata: dict, output: Path, model_ok: bool) -> str:
                     candidate = result["answer"].replace("\r\n", "\n").strip()
                     if safe_text(candidate.replace("\n", " "), 2500):
                         answer = candidate
+                        if left_out := metadata.get("left_out"):
+                            answer += f"\n\nThis answer does not cover {len(left_out)} changed files Codex was not shown."
         except (OSError, ValueError):
             pass
     snapshot = metadata["snapshot"]
@@ -484,9 +553,14 @@ def finish(directory: Path) -> None:
             publication["jira_review"] = {
                 "decision": decision,
                 "summary": result["summary"],
-                "human_checks": [finding["human_check"] for finding in result["findings"]],
+                "human_checks": [finding["human_check"] for finding in result["findings"]]
+                + (
+                    [f"Review the {len(result['left_out'])} changed files Codex did not read, listed on GitHub."]
+                    if "left_out" in result
+                    else []
+                ),
             }
-        evidence = {key: value for key, value in metadata.items() if key not in {"files", "handoff"}}
+        evidence = {key: value for key, value in metadata.items() if key not in {"files", "handoff", "changed_files", "left_out"}}
         evidence.update(schema_version=1, **result)
         (directory / "decision.json").write_text(json.dumps(evidence, indent=2) + "\n")
     with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a") as summary:
