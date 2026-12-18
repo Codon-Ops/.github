@@ -4,6 +4,7 @@ import base64
 import importlib.util
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -55,6 +56,7 @@ class ReviewDecisionTests(unittest.TestCase):
                 "REVIEW_REQUIRED_CHECKS": "typecheck,unit",
                 "REVIEW_TARGET_BRANCHES": "main,staging",
                 "REVIEW_ALLOW_ANY_TARGET_BRANCH": "false",
+                "REVIEW_VERIFICATION_POLICY_PATHS": "",
                 "REVIEW_PUBLISHER_APP_SLUG": "",
                 "REVIEW_AUTHENTICATED_APP_SLUG": "",
                 "JIRA_PROJECT_KEYS": "",
@@ -151,6 +153,61 @@ class ReviewDecisionTests(unittest.TestCase):
                 self.subTest(required=required),
                 patch.dict(os.environ, {"REVIEW_REQUIRED_CHECKS": required}),
                 self.assertRaises(ValueError),
+            ):
+                review.ReviewProfile.load()
+
+    def test_verification_policy_requires_all_files_to_match_trusted_regular_files(self):
+        paths = [".github/workflows/custom-ci.yml", "scripts/qa/qa.py", "scripts/qa/checks.toml"]
+        trusted = "a" * 40
+        candidate = self.pr["merge_commit_sha"]
+        tree = {
+            "truncated": False,
+            "tree": [
+                {"path": path, "type": "blob", "mode": "100644", "sha": "d" * 40}
+                for path in paths
+            ],
+        }
+        env = {
+            "GITHUB_SHA": trusted,
+            "REVIEW_VERIFICATION_POLICY_PATHS": f"{paths[0]},{paths[1]}\n{paths[2]}",
+        }
+        cases = {
+            "matching": tree,
+            "modified": {**tree, "tree": [{**tree["tree"][0], "sha": "e" * 40}, *tree["tree"][1:]]},
+            "missing": {**tree, "tree": tree["tree"][1:]},
+            "symlink": {**tree, "tree": [{**tree["tree"][0], "mode": "120000"}, *tree["tree"][1:]]},
+            "truncated": {**tree, "truncated": True},
+            "unreadable": subprocess.CalledProcessError(1, "gh"),
+        }
+        for case, candidate_tree in cases.items():
+            with self.subTest(case=case), patch.dict(os.environ, env):
+                directory = self.root / case
+                responses = [self.pr, tree, candidate_tree]
+                if case == "matching":
+                    responses += [[{"artifacts": self.artifacts}], [self.file], self.pr]
+                with patch.object(review, "github", side_effect=responses) as github:
+                    review.prepare(directory)
+                    self.assertEqual(
+                        [call.args[0] for call in github.call_args_list[1:3]],
+                        [
+                            f"repos/example/service/git/trees/{trusted}?recursive=1",
+                            f"repos/example/service/git/trees/{candidate}?recursive=1",
+                        ],
+                    )
+                metadata = json.loads((directory / "metadata.json").read_text())
+                if case == "matching":
+                    self.assertNotIn("handoff", metadata)
+                    self.assertTrue((directory / "candidate.json").exists())
+                else:
+                    self.assertIn("verification files could not be matched", metadata["handoff"])
+                    self.assertFalse((directory / "candidate.json").exists())
+
+    def test_invalid_verification_policy_paths_are_rejected(self):
+        for paths in ("/scripts/qa.py", "scripts/../qa.py", "scripts/*", "scripts/qa.py,scripts/qa.py"):
+            with (
+                self.subTest(paths=paths),
+                patch.dict(os.environ, {"REVIEW_VERIFICATION_POLICY_PATHS": paths}),
+                self.assertRaisesRegex(ValueError, "verification_policy_paths"),
             ):
                 review.ReviewProfile.load()
 

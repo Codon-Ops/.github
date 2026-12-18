@@ -23,6 +23,10 @@ on:
         description: Accept any PR target branch instead of using the target_branches list.
         type: boolean
         default: false
+      verification_policy_paths:
+        description: Comma- or newline-separated verification files that must match the default branch.
+        type: string
+        default: ''
       source_paths:
         description: Newline-separated sparse checkout paths for approved default-branch context.
         type: string
@@ -59,6 +63,7 @@ env:
   REVIEW_REQUIRED_CHECKS: ${{ inputs.required_checks }}
   REVIEW_TARGET_BRANCHES: ${{ inputs.target_branches }}
   REVIEW_ALLOW_ANY_TARGET_BRANCH: ${{ inputs.allow_any_target_branch }}
+  REVIEW_VERIFICATION_POLICY_PATHS: ${{ inputs.verification_policy_paths }}
   REVIEW_FOLLOW_UP_COMMAND: ${{ inputs.follow_up_command }}
   REVIEW_PUBLISHER_APP_SLUG: ${{ inputs.publisher_app_slug }}
   JIRA_PROJECT_KEYS: ${{ inputs.jira_project_keys }}

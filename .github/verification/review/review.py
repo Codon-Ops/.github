@@ -47,6 +47,7 @@ class ReviewProfile:
     branches: tuple[str, ...] | None
     command: str
     app_slug: str
+    verification_policy_paths: tuple[str, ...]
 
     @property
     def bot_login(self) -> str:
@@ -62,6 +63,11 @@ class ReviewProfile:
         allow_any = os.environ.get("REVIEW_ALLOW_ANY_TARGET_BRANCH", "false")
         command = os.environ.get("REVIEW_FOLLOW_UP_COMMAND", "/code-review")
         app_slug = os.environ.get("REVIEW_PUBLISHER_APP_SLUG", "")
+        policy_paths = tuple(
+            line.strip()
+            for line in os.environ.get("REVIEW_VERIFICATION_POLICY_PATHS", "").replace(",", "\n").splitlines()
+            if line.strip()
+        )
         slug = r"[a-z0-9][a-z0-9_-]{0,62}"
         if not COMMAND.fullmatch(command):
             raise ValueError(
@@ -79,7 +85,16 @@ class ReviewProfile:
             raise ValueError("target_branches must contain branch names")
         if allow_any not in {"true", "false"}:
             raise ValueError("allow_any_target_branch must be a boolean")
-        return cls(workflow, component, checks, None if allow_any == "true" else branches, command, app_slug)
+        if len(set(policy_paths)) != len(policy_paths) or any(
+            any(part in {"", ".", ".."} or not re.fullmatch(r"[A-Za-z0-9_.-]+", part)
+                for part in path.split("/"))
+            for path in policy_paths
+        ):
+            raise ValueError("verification_policy_paths must contain unique literal repository-relative file paths")
+        return cls(
+            workflow, component, checks, None if allow_any == "true" else branches,
+            command, app_slug, policy_paths,
+        )
 
 
 def github(path: str, *, method: str = "GET", body: dict | None = None, pages: bool = False):
@@ -98,6 +113,35 @@ def github(path: str, *, method: str = "GET", body: dict | None = None, pages: b
         check=True,
     )
     return json.loads(response.stdout)
+
+
+def verification_policy_blobs(repo: str, sha: str, paths: tuple[str, ...]) -> dict:
+    """Read ordinary file identities from a single immutable Git tree."""
+    tree = github(f"repos/{repo}/git/trees/{sha}?recursive=1")
+    if tree.get("truncated") is not False:
+        raise ValueError("Incomplete verification policy tree")
+    return {
+        entry["path"]: (entry["mode"], entry["sha"])
+        for entry in tree["tree"]
+        if entry["path"] in paths
+        and entry["type"] == "blob"
+        and entry["mode"] in {"100644", "100755"}
+        and SHA.fullmatch(entry["sha"])
+    }
+
+
+def verification_policy_matches(
+    repo: str, candidate: str, trusted: str, paths: tuple[str, ...]
+) -> bool:
+    """Accept policy evidence only if all the named files match trusted context."""
+    if not SHA.fullmatch(trusted):
+        return False
+    try:
+        expected = verification_policy_blobs(repo, trusted, paths)
+        actual = verification_policy_blobs(repo, candidate, paths)
+    except (AttributeError, KeyError, OSError, TypeError, ValueError, subprocess.SubprocessError):
+        return False
+    return len(expected) == len(paths) and expected == actual
 
 
 def write_output(**values: str) -> None:
@@ -282,6 +326,14 @@ def prepare(directory: Path) -> None:
     candidate = snapshot["candidate"]
     if not isinstance(candidate, str) or not SHA.fullmatch(candidate):
         handoff("GitHub did not provide a merge candidate. Check mergeability and rerun verification.")
+        return
+    if profile.verification_policy_paths and not verification_policy_matches(
+        repo, candidate, os.environ.get("GITHUB_SHA", ""), profile.verification_policy_paths
+    ):
+        handoff(
+            "The merge candidate's verification files could not be matched to the trusted default branch. "
+            "Inspect the configured workflow and verification scripts, then verify the candidate manually."
+        )
         return
     prefix = f"verification-{profile.component}-{candidate}-{run['id']}-{run['run_attempt']}-"
     pages = github(f"repos/{repo}/actions/runs/{run['id']}/artifacts?per_page=100", pages=True)
