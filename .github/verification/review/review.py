@@ -44,7 +44,7 @@ class ReviewProfile:
     workflow: str
     component: str
     checks: tuple[str, ...]
-    branches: tuple[str, ...]
+    branches: tuple[str, ...] | None
     command: str
     app_slug: str
 
@@ -59,6 +59,7 @@ class ReviewProfile:
         component = os.environ["REVIEW_VERIFICATION_COMPONENT"]
         checks = tuple(part.strip() for part in os.environ["REVIEW_REQUIRED_CHECKS"].split(","))
         branches = tuple(part.strip() for part in os.environ["REVIEW_TARGET_BRANCHES"].split(","))
+        allow_any = os.environ.get("REVIEW_ALLOW_ANY_TARGET_BRANCH", "false")
         command = os.environ.get("REVIEW_FOLLOW_UP_COMMAND", "/code-review")
         app_slug = os.environ.get("REVIEW_PUBLISHER_APP_SLUG", "")
         slug = r"[a-z0-9][a-z0-9_-]{0,62}"
@@ -76,7 +77,9 @@ class ReviewProfile:
             raise ValueError("required_checks must contain unique check IDs")
         if any(not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_./-]*", branch) for branch in branches):
             raise ValueError("target_branches must contain branch names")
-        return cls(workflow, component, checks, branches, command, app_slug)
+        if allow_any not in {"true", "false"}:
+            raise ValueError("allow_any_target_branch must be a boolean")
+        return cls(workflow, component, checks, None if allow_any == "true" else branches, command, app_slug)
 
 
 def github(path: str, *, method: str = "GET", body: dict | None = None, pages: bool = False):
@@ -123,12 +126,12 @@ def revision(pr: dict) -> dict:
     }
 
 
-def is_current(pr: dict, snapshot: dict, branches: tuple[str, ...]) -> bool:
+def is_current(pr: dict, snapshot: dict, branches: tuple[str, ...] | None) -> bool:
     """Ensure the review still applies to the open PR."""
     return (
         pr["state"] == "open"
         and not pr["draft"]
-        and pr["base"]["ref"] in branches
+        and (branches is None or pr["base"]["ref"] in branches)
         and revision(pr) == snapshot
     )
 

@@ -19,6 +19,10 @@ on:
         description: Comma-separated PR target branches.
         type: string
         default: main
+      allow_any_target_branch:
+        description: Accept any PR target branch instead of using the target_branches list.
+        type: boolean
+        default: false
       source_paths:
         description: Newline-separated sparse checkout paths for approved default-branch context.
         type: string
@@ -54,6 +58,7 @@ env:
   REVIEW_VERIFICATION_COMPONENT: ${{ inputs.verification_component }}
   REVIEW_REQUIRED_CHECKS: ${{ inputs.required_checks }}
   REVIEW_TARGET_BRANCHES: ${{ inputs.target_branches }}
+  REVIEW_ALLOW_ANY_TARGET_BRANCH: ${{ inputs.allow_any_target_branch }}
   REVIEW_FOLLOW_UP_COMMAND: ${{ inputs.follow_up_command }}
   REVIEW_PUBLISHER_APP_SLUG: ${{ inputs.publisher_app_slug }}
   JIRA_PROJECT_KEYS: ${{ inputs.jira_project_keys }}
