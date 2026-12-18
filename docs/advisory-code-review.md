@@ -64,6 +64,12 @@ GitHub needs the caller on the default branch to receive `workflow_run` and `iss
 
 `source_paths` controls the supporting files checked out from the trusted default branch. The reviewer separately gathers the current PR title, description, and diff. For a follow-up it also gathers the question and relevant conversation. Use synthetic examples and keep credentials, customer records, and regulated data out of all of those inputs. For narrow pilots, combine the verification workflow's path trigger with a full candidate-diff check that fails when the PR also changes a file outside the approved paths. A path trigger alone can start a run for a mixed-scope PR. The reviewer routes failed or missing verification evidence to a human.
 
+### What Codex reads in a large or mixed PR
+
+Some changed files are kept from the model. These are workflow, policy and credential-related files, files with credential-like text, files without a complete text diff, and files that do not fit the context limit. When a PR does not fit, source files go first, then tests, then documentation and lock files.
+
+Codex reviews the remaining files. The comment lists the files it did not read with the reason for each, and the decision is always `HUMAN_REVIEW_REQUIRED` while that list has an entry. When nothing is left to read, or the PR changes more than 100 files, the whole change goes to a human as before.
+
 ### Check credential isolation
 
 Keep the PR verification job free of deployment credentials and OIDC write access. The review job needs `id-token: write` for OpenAI. If the repository also uses OIDC for deployment, have the deployment owner verify the active cloud role trust before enabling the review job. A trust rule that accepts the repository and default branch alone can cover more workflows than the deployment job. Verify isolation in the cloud provider's live role policy. Coordinate changes to repository-wide subject customization with the deployment owner because they can affect existing OIDC consumers. [GitHub's OIDC guidance for AWS](https://docs.github.com/en/actions/how-tos/secure-your-work/security-harden-deployments/oidc-in-aws)

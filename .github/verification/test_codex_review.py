@@ -74,14 +74,15 @@ class ReviewDecisionTests(unittest.TestCase):
         }
         self.directory = self.root / "review"
 
-    def prepare(self):
+    def prepare(self, *others):
+        self.pr["changed_files"] = 1 + len(others)
         with patch.object(
             review,
             "github",
             side_effect=[
                 self.pr,
                 [{"artifacts": self.artifacts}],
-                [self.file],
+                [self.file, *others],
                 self.pr,
             ],
         ):
@@ -129,6 +130,94 @@ class ReviewDecisionTests(unittest.TestCase):
         self.file["filename"] = "src/module.py"
         self.file["additions"] = 2
         self.assertIn("complete textual diff", self.prepare()["handoff"])
+
+    def change(self, filename, patch="@@ -1 +1 @@\n-old\n+new", **values):
+        return {**self.file, "filename": filename, "patch": patch, **values}
+
+    def decide(self, metadata, decision, *findings):
+        """Run the steps after the model with a valid answer, and return what they publish."""
+        answer = {"decision": decision, "summary": "The export change is covered.", "findings": list(findings)}
+        (self.directory / "result.json").write_text(json.dumps(answer))
+        (self.root / "output.txt").write_text("")
+        env = {
+            "GITHUB_STEP_SUMMARY": str(self.root / "summary"),
+            "GITHUB_RUN_ID": "7",
+            "MODEL_OUTCOME": "success",
+            "JIRA_PROJECT_KEYS": "AS",
+        }
+        with patch.dict(os.environ, env):
+            review.finish(self.directory)
+        output = dict(line.split("=", 1) for line in (self.root / "output.txt").read_text().splitlines())
+        return output["decision"], json.loads(base64.b64decode(output["publication"]))
+
+    def test_a_mixed_change_is_read_without_the_files_a_human_owns(self):
+        token = "@@ -1 +1 @@\n-old\n+token = '" + "x" * 20 + "'"
+        metadata = self.prepare(
+            self.change(".github/workflows/deploy.yml"),
+            self.change("src/moved.py", previous_filename="config/.env.example"),
+            self.change("src/logo.py", additions=9),
+            self.change("src/settings.py", token),
+        )
+        self.assertNotIn("handoff", metadata)
+        material = (self.directory / "candidate.json").read_text()
+        context = json.loads(material)
+        self.assertEqual([item["filename"] for item in context["changes"]], ["src/module.py"])
+        reasons = {item["path"]: item["reason"] for item in context["not_shown"]}
+        self.assertEqual(
+            reasons,
+            {
+                ".github/workflows/deploy.yml": "workflow, policy, or credential-related file",
+                "src/moved.py": "workflow, policy, or credential-related file",
+                "src/logo.py": "no complete textual diff",
+                "src/settings.py": "credential-like text",
+            },
+        )
+        self.assertNotIn("x" * 20, material)
+        self.assertIn("withheld from you", (self.directory / "prompt.md").read_text())
+
+    def test_files_left_out_always_need_a_human_and_are_listed(self):
+        metadata = self.prepare(self.change(".github/workflows/deploy.yml"))
+        decision, publication = self.decide(metadata, review.PASS)
+        self.assertEqual(decision, review.HUMAN)
+        self.assertIn("raised no concern in the 1 files it read", publication["jira_review"]["summary"])
+        self.assertIn("Not read by Codex, review by hand** (1 changed files)", publication["body"])
+        self.assertIn(review.markdown(".github/workflows/deploy.yml"), publication["body"])
+        self.assertIn("Review the 1 changed files", publication["jira_review"]["human_checks"][-1])
+        evidence = json.loads((self.directory / "decision.json").read_text())
+        self.assertEqual(evidence["left_out"], metadata["left_out"])
+
+    def test_a_change_read_in_full_can_still_pass(self):
+        decision, publication = self.decide(self.prepare(), review.PASS)
+        self.assertEqual(decision, review.PASS)
+        self.assertNotIn("Not read by Codex", publication["body"])
+        self.assertNotIn("withheld", (self.directory / "prompt.md").read_text())
+
+    def test_a_large_change_is_read_up_to_the_limit_source_first(self):
+        def big(name, size):
+            return self.change(name, "@@ -1 +1 @@\n-old\n+" + "é" * (size // 2))
+
+        self.prepare(
+            big("docs/guide.md", 40_000), big("tests/test_export.py", 40_000), big("src/export.py", 40_000),
+            big("src/huge.py", 120_000),
+        )
+        material = (self.directory / "candidate.json").read_bytes()
+        context = json.loads(material)
+        self.assertLessEqual(len(material), review.MODEL_LIMIT)
+        self.assertEqual(
+            [item["filename"] for item in context["changes"]],
+            ["src/module.py", "src/export.py", "tests/test_export.py"],
+        )
+        self.assertEqual({item["path"] for item in context["not_shown"]}, {"src/huge.py", "docs/guide.md"})
+
+    def test_a_reply_says_when_it_did_not_see_every_file(self):
+        metadata = {**self.prepare(self.change("AGENTS.md")), "question_id": 42}
+        output = self.root / "answer.json"
+        output.write_text(json.dumps({"answer": "Run the retry test."}))
+        self.assertIn("does not cover 1 changed files", review.render_reply(metadata, output, True))
+
+    def test_credential_like_text_in_the_description_still_hands_off(self):
+        self.pr["body"] = "password = 'synthetic-value-only'"
+        self.assertIn("credential-like", self.prepare()["handoff"])
 
     def test_strict_decisions_and_provider_failure(self):
         output = self.root / "model.json"
